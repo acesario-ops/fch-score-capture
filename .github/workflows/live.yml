@@ -30,6 +30,9 @@ permissions:
 concurrency:
   group: live
   cancel-in-progress: false
+defaults:
+  run:
+    shell: bash # bash -eo pipefail, so a failed filtered step fails the run
 jobs:
   live:
     if: github.repository == 'acesario-ops/fch-score-capture' && vars.FCHI_LIVE_ENABLED != 'false'
