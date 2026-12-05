@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Runs one step of the live-score check with its output kept out of this
+# public repository's logs. Only lines matching the step's allowlist are
+# printed; on failure only the step name, exit code and error type are shown,
+# never a traceback or message that could quote private code. The step is
+# retried with a pause between attempts.
+# Usage: quiet LABEL ATTEMPTS PAUSE_SECONDS ALLOW_REGEX -- COMMAND...
+set -u
+label=$1 tries=$2 pause=$3 allow=$4
+shift 5
+log=$(mktemp "${RUNNER_TEMP:-/tmp}/step.XXXXXX")
+code=1
+for i in $(seq 1 "$tries"); do
+  if "$@" >"$log" 2>&1; then
+    grep -E -- "$allow" "$log" | cut -c1-300 || true
+    rm -f "$log"
+    exit 0
+  else
+    code=$?
+  fi
+  kind=$(grep -oE '^[A-Za-z_.]*(Error|Exception|Timeout)[A-Za-z]*' "$log" | tail -1)
+  echo "$label failed (exit $code, attempt $i of $tries)${kind:+: ${kind##*.}}"
+  [ "$i" -lt "$tries" ] && sleep "$pause"
+done
+rm -f "$log"
+exit "$code"

@@ -1,0 +1,89 @@
+name: Live scores
+# First Click Hockey live-score check. This public repository holds only this
+# workflow and bin/quiet, so the check uses GitHub's free public-repository
+# minutes. Each run checks out the private First Click Hockey repository
+# read-only (secret FCH_SOURCE_TOKEN: Contents read on that repository only,
+# never written to disk by checkout) and runs its capture scripts: one ordinary
+# browser session reads today's league games from the league's public schedule
+# page (only the age groups playing) and posts them to firstclick.ca,
+# authorized by this workflow's short-lived GitHub OIDC token.
+# Logs are public, so every step that runs private code goes through bin/quiet,
+# which prints only allowlisted summary lines. No caches and no artifacts.
+# Started every 5 minutes by firstclick.ca while games await a score; the
+# schedule below is a backup. A run exits within seconds when no game needs
+# checking. Kill switch: set the repository variable FCHI_LIVE_ENABLED to "false".
+on:
+  schedule:
+    - cron: '*/10 21-23 * * 1-5' # weekdays from 4 pm Toronto (EST)
+    - cron: '*/10 0-8 * * 2-6'   # weekday evenings, late scores until about 3-4 am Toronto
+    - cron: '*/10 12-23 * * 0,6' # weekends from 7 am Toronto
+    - cron: '*/10 0-8 * * 0,1'   # weekend evenings, late scores until about 3-4 am Toronto
+  workflow_dispatch:
+    inputs:
+      source:
+        description: 'Who started the run (leave as "manual" to always read the schedule)'
+        required: false
+        default: manual
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: live
+  cancel-in-progress: false
+jobs:
+  live:
+    if: github.repository == 'acesario-ops/fch-score-capture' && vars.FCHI_LIVE_ENABLED != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: acesario-ops/hockey-index
+          ref: main
+          token: ${{ secrets.FCH_SOURCE_TOKEN }}
+          path: fch
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check for games in progress
+        id: window
+        working-directory: fch
+        run: |
+          ../bin/quiet "Window check" 2 10 '^(run|day|ages)=|^Toronto ' -- \
+            sh -c 'node scripts/gthl-live-window.mjs 2>&1' | tee "$RUNNER_TEMP/window.txt"
+          grep -E '^(run|day|ages)=' "$RUNNER_TEMP/window.txt" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        if: steps.window.outputs.run == 'true' || (github.event_name == 'workflow_dispatch' && inputs.source != 'worker')
+        with:
+          python-version: '3.12'
+      - name: Install browser automation
+        if: steps.window.outputs.run == 'true' || (github.event_name == 'workflow_dispatch' && inputs.source != 'worker')
+        run: |
+          bin/quiet "Install" 3 15 '^Successfully installed' -- pip install --no-cache-dir playwright==1.55.0
+      - name: Capture the day's games
+        if: steps.window.outputs.run == 'true' || (github.event_name == 'workflow_dispatch' && inputs.source != 'worker')
+        working-directory: fch
+        env:
+          FCHI_AGES: ${{ steps.window.outputs.ages }}
+          DAY: ${{ steps.window.outputs.day }}
+        run: |
+          ../bin/quiet "Capture" 2 20 '^Captured [0-9]+ rows' -- python scripts/gthl-capture.py "$DAY" "$DAY" "$RUNNER_TEMP/capture.json"
+      - name: Build live payload
+        if: steps.window.outputs.run == 'true' || (github.event_name == 'workflow_dispatch' && inputs.source != 'worker')
+        working-directory: fch
+        run: |
+          ../bin/quiet "Payload" 1 0 '^[0-9]{4}-[0-9]{2}-[0-9]{2}: [0-9]+ league games' -- node scripts/gthl-live.mjs "$RUNNER_TEMP/capture.json" "$RUNNER_TEMP/live.json"
+      - name: Post to firstclick.ca
+        if: steps.window.outputs.run == 'true' || (github.event_name == 'workflow_dispatch' && inputs.source != 'worker')
+        working-directory: fch
+        run: |
+          TOKEN=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://firstclick.ca" 2>/dev/null | python -c 'import json,sys;print(json.load(sys.stdin)["value"])' 2>/dev/null) || { echo "Could not get the OIDC token"; exit 1; }
+          echo "::add-mask::$TOKEN"
+          FCHI_OIDC_TOKEN="$TOKEN" ../bin/quiet "Post" 2 15 '^[0-9]{3} \{' -- python scripts/gthl-live-post.py "$RUNNER_TEMP/live.json"
+      - name: Remove the private checkout
+        if: always()
+        run: rm -rf fch "$RUNNER_TEMP"/capture.json "$RUNNER_TEMP"/live.json "$RUNNER_TEMP"/window.txt
